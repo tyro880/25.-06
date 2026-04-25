@@ -26,6 +26,24 @@ class LineNumberArea(QWidget):
     def __init__(self, editor):
         super().__init__(editor)
         self.code_editor = editor
+        self.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.customContextMenuRequested.connect(self.show_context_menu)
+    
+    def show_context_menu(self, position):
+        global_pos = self.mapToGlobal(position)
+        line_number = self.code_editor.get_line_number_at_position(position)
+        
+        menu = QMenu(self)
+        
+        copy_action = QAction("复制当前行", self)
+        copy_action.triggered.connect(lambda: self.code_editor.copy_line(line_number))
+        menu.addAction(copy_action)
+        
+        goto_action = QAction("跳转到指定行号", self)
+        goto_action.triggered.connect(self.code_editor.goto_line)
+        menu.addAction(goto_action)
+        
+        menu.exec(global_pos)
 
     def sizeHint(self):
         return QSize(self.code_editor.line_number_area_width(), 0)
@@ -78,21 +96,74 @@ class CodeEditor(QTextEdit):
             QRect(cr.left(), cr.top(), self.line_number_area_width(), cr.height())
         )
     
+    def get_line_number_at_position(self, position):
+        y = position.y()
+        block = self.firstVisibleBlock()
+        while block.isValid():
+            block_geometry = self.blockBoundingGeometry(block)
+            translated_geometry = block_geometry.translated(self.contentOffset())
+            if y >= translated_geometry.top() and y <= translated_geometry.bottom():
+                return block.blockNumber() + 1
+            block = block.next()
+        return self.textCursor().blockNumber() + 1
+    
+    def copy_line(self, line_number):
+        if line_number < 1 or line_number > self.blockCount():
+            return
+        
+        cursor = QTextCursor(self.document().findBlockByLineNumber(line_number - 1))
+        cursor.select(QTextCursor.LineUnderCursor)
+        line_text = cursor.selectedText()
+        
+        clipboard = QApplication.clipboard()
+        clipboard.setText(line_text)
+    
+    def goto_line(self):
+        max_line = self.blockCount()
+        line, ok = QInputDialog.getInt(
+            self, "跳转到行", 
+            f"请输入行号 (1-{max_line}):",
+            min=1, max=max_line
+        )
+        if ok:
+            cursor = QTextCursor(self.document().findBlockByLineNumber(line - 1))
+            self.setTextCursor(cursor)
+            self.ensureCursorVisible()
+    
     def line_number_area_paint_event(self, event):
         painter = QPainter(self.line_number_area)
         painter.fillRect(event.rect(), QColor("#f5f5f5"))
+        
+        cursor = self.textCursor()
+        current_block_number = cursor.blockNumber()
+        
+        normal_font = QFont("Consolas", 10)
+        bold_font = QFont("Consolas", 10, QFont.Bold)
         
         block = self.firstVisibleBlock()
         block_number = block.blockNumber()
         top = self.blockBoundingGeometry(block).translated(self.contentOffset()).top()
         bottom = top + self.blockBoundingRect(block).height()
         
-        painter.setPen(QColor("#999999"))
-        painter.setFont(QFont("Consolas", 10))
-        
         while block.isValid() and top <= event.rect().bottom():
             if block.isVisible() and bottom >= event.rect().top():
                 number = str(block_number + 1)
+                
+                if block_number == current_block_number:
+                    highlight_rect = QRect(
+                        0, 
+                        int(top),
+                        self.line_number_area.width(),
+                        int(self.fontMetrics().height() + 4)
+                    )
+                    painter.fillRect(highlight_rect, QColor("#e0e8f0"))
+                    
+                    painter.setPen(QColor("#333333"))
+                    painter.setFont(bold_font)
+                else:
+                    painter.setPen(QColor("#999999"))
+                    painter.setFont(normal_font)
+                
                 painter.drawText(
                     0, int(top),
                     self.line_number_area.width() - 5,
@@ -104,17 +175,6 @@ class CodeEditor(QTextEdit):
             top = bottom
             bottom = top + self.blockBoundingRect(block).height()
             block_number += 1
-        
-        cursor = self.textCursor()
-        current_line = cursor.blockNumber()
-        
-        highlight_rect = QRect(
-            0, 
-            int(self.blockBoundingGeometry(cursor.block()).translated(self.contentOffset()).top()),
-            self.line_number_area.width(),
-            int(self.fontMetrics().height() + 4)
-        )
-        painter.fillRect(highlight_rect, QColor("#e0e8f0"))
     
     def highlight_current_line(self):
         extra_selections = []
@@ -595,53 +655,30 @@ class MarkdownNotesApp(QMainWindow):
             self.notes[self.current_note] = content
             self.update_preview()
     
-    def highlight_code_block(self, code, language=None):
-        try:
-            if language:
-                lexer = get_lexer_by_name(language, stripall=True)
-            else:
-                try:
-                    lexer = guess_lexer(code)
-                except:
-                    lexer = get_lexer_by_name('text', stripall=True)
-        except:
-            lexer = get_lexer_by_name('text', stripall=True)
-        
-        formatter = HtmlFormatter(
-            style='monokai',
-            noclasses=True,
-            nowrap=False,
-            linenos=False
-        )
-        
-        return highlight(code, lexer, formatter)
-    
     def update_preview(self):
         markdown_text = self.editor.toPlainText()
         
-        code_block_pattern = re.compile(r'```(\w+)?\n(.*?)```', re.DOTALL)
-        
-        def replace_code_block(match):
-            language = match.group(1)
-            code = match.group(2)
-            highlighted = self.highlight_code_block(code, language)
-            return f'<div class="code-block-wrapper">{highlighted}</div>'
-        
-        processed_text = code_block_pattern.sub(replace_code_block, markdown_text)
-        
         html = markdown.markdown(
-            processed_text,
+            markdown_text,
             extensions=[
                 'fenced_code',
+                'codehilite',
                 'tables',
                 'toc',
                 'nl2br',
                 'sane_lists'
-            ]
+            ],
+            extension_configs={
+                'codehilite': {
+                    'pygments_style': 'monokai',
+                    'linenums': False,
+                    'guess_lang': True
+                }
+            }
         )
         
         formatter = HtmlFormatter(style='monokai')
-        pygments_css = formatter.get_style_defs('.highlight')
+        pygments_css = formatter.get_style_defs('.codehilite')
         
         css = f"""
         <style>
@@ -707,88 +744,22 @@ class MarkdownNotesApp(QMainWindow):
                 padding: 0;
                 font-size: 14px;
             }}
-            .code-block-wrapper {{
-                margin: 15px 0;
-            }}
-            .code-block-wrapper .highlight {{
+            .codehilite {{
                 background-color: #272822 !important;
                 border-radius: 5px;
                 padding: 15px;
                 overflow-x: auto;
-                margin: 0;
+                margin: 15px 0;
             }}
-            .code-block-wrapper .highlight pre {{
+            .codehilite pre {{
                 margin: 0;
                 padding: 0;
                 border: none;
+                background-color: transparent !important;
             }}
-            .code-block-wrapper .highlight .hll {{
+            .codehilite .hll {{
                 background-color: #49483e;
             }}
-            .code-block-wrapper .highlight .c {{ color: #75715e; }}
-            .code-block-wrapper .highlight .err {{ color: #960050; background-color: #1e0010; }}
-            .code-block-wrapper .highlight .k {{ color: #66d9ef; }}
-            .code-block-wrapper .highlight .l {{ color: #ae81ff; }}
-            .code-block-wrapper .highlight .n {{ color: #f8f8f2; }}
-            .code-block-wrapper .highlight .o {{ color: #f92672; }}
-            .code-block-wrapper .highlight .p {{ color: #f8f8f2; }}
-            .code-block-wrapper .highlight .ch {{ color: #75715e; }}
-            .code-block-wrapper .highlight .cm {{ color: #75715e; }}
-            .code-block-wrapper .highlight .cp {{ color: #75715e; }}
-            .code-block-wrapper .highlight .cpf {{ color: #75715e; }}
-            .code-block-wrapper .highlight .c1 {{ color: #75715e; }}
-            .code-block-wrapper .highlight .cs {{ color: #75715e; }}
-            .code-block-wrapper .highlight .gd {{ color: #f92672; }}
-            .code-block-wrapper .highlight .ge {{ font-style: italic; }}
-            .code-block-wrapper .highlight .gi {{ color: #a6e22e; }}
-            .code-block-wrapper .highlight .gs {{ font-weight: bold; }}
-            .code-block-wrapper .highlight .gu {{ color: #75715e; }}
-            .code-block-wrapper .highlight .kc {{ color: #66d9ef; }}
-            .code-block-wrapper .highlight .kd {{ color: #66d9ef; }}
-            .code-block-wrapper .highlight .kn {{ color: #f92672; }}
-            .code-block-wrapper .highlight .kp {{ color: #66d9ef; }}
-            .code-block-wrapper .highlight .kr {{ color: #66d9ef; }}
-            .code-block-wrapper .highlight .kt {{ color: #66d9ef; }}
-            .code-block-wrapper .highlight .ld {{ color: #e6db74; }}
-            .code-block-wrapper .highlight .m {{ color: #ae81ff; }}
-            .code-block-wrapper .highlight .s {{ color: #e6db74; }}
-            .code-block-wrapper .highlight .na {{ color: #a6e22e; }}
-            .code-block-wrapper .highlight .nb {{ color: #f8f8f2; }}
-            .code-block-wrapper .highlight .nc {{ color: #a6e22e; }}
-            .code-block-wrapper .highlight .no {{ color: #66d9ef; }}
-            .code-block-wrapper .highlight .nd {{ color: #a6e22e; }}
-            .code-block-wrapper .highlight .ni {{ color: #f8f8f2; }}
-            .code-block-wrapper .highlight .ne {{ color: #a6e22e; }}
-            .code-block-wrapper .highlight .nf {{ color: #a6e22e; }}
-            .code-block-wrapper .highlight .nl {{ color: #f8f8f2; }}
-            .code-block-wrapper .highlight .nn {{ color: #f8f8f2; }}
-            .code-block-wrapper .highlight .nx {{ color: #a6e22e; }}
-            .code-block-wrapper .highlight .py {{ color: #f8f8f2; }}
-            .code-block-wrapper .highlight .nt {{ color: #f92672; }}
-            .code-block-wrapper .highlight .nv {{ color: #f8f8f2; }}
-            .code-block-wrapper .highlight .ow {{ color: #f92672; }}
-            .code-block-wrapper .highlight .w {{ color: #f8f8f2; }}
-            .code-block-wrapper .highlight .mb {{ color: #ae81ff; }}
-            .code-block-wrapper .highlight .mf {{ color: #ae81ff; }}
-            .code-block-wrapper .highlight .mh {{ color: #ae81ff; }}
-            .code-block-wrapper .highlight .mi {{ color: #ae81ff; }}
-            .code-block-wrapper .highlight .mo {{ color: #ae81ff; }}
-            .code-block-wrapper .highlight .sb {{ color: #e6db74; }}
-            .code-block-wrapper .highlight .sc {{ color: #e6db74; }}
-            .code-block-wrapper .highlight .sd {{ color: #e6db74; }}
-            .code-block-wrapper .highlight .s2 {{ color: #e6db74; }}
-            .code-block-wrapper .highlight .se {{ color: #ae81ff; }}
-            .code-block-wrapper .highlight .sh {{ color: #e6db74; }}
-            .code-block-wrapper .highlight .si {{ color: #e6db74; }}
-            .code-block-wrapper .highlight .sx {{ color: #e6db74; }}
-            .code-block-wrapper .highlight .sr {{ color: #e6db74; }}
-            .code-block-wrapper .highlight .s1 {{ color: #e6db74; }}
-            .code-block-wrapper .highlight .ss {{ color: #e6db74; }}
-            .code-block-wrapper .highlight .bp {{ color: #f8f8f2; }}
-            .code-block-wrapper .highlight .vc {{ color: #f8f8f2; }}
-            .code-block-wrapper .highlight .vg {{ color: #f8f8f2; }}
-            .code-block-wrapper .highlight .vi {{ color: #f8f8f2; }}
-            .code-block-wrapper .highlight .il {{ color: #ae81ff; }}
             blockquote {{
                 border-left: 4px solid #4183C4;
                 padding-left: 15px;
